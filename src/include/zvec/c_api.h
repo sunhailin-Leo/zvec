@@ -1251,6 +1251,11 @@ ZVEC_EXPORT zvec_error_code_t ZVEC_CALL zvec_index_params_set_invert_params(
  *   stemmer:
  *     - "stemmer_lang" (Snowball language/algorithm; default "english"),
  *       for example {"stemmer_lang":"porter"} for ES behaviour.
+ * Index-level (read by the indexer, not the tokenizer pipeline):
+ *   - "store_positions" (boolean, default true). When false, per-(term,
+ *     doc) position lists are not written to the index: ingestion is
+ *     faster and the index is smaller, but phrase queries are rejected
+ *     with an error. Term / BM25 queries are unaffected.
  * @return ZVEC_OK on success, error code on failure
  */
 ZVEC_EXPORT zvec_error_code_t ZVEC_CALL zvec_index_params_set_fts_params(

@@ -182,6 +182,31 @@ class FtsColumnIndexerTest : public ::testing::Test {
     return indexer;
   }
 
+  // Like make_indexer(), but with explicit extra_params (JSON object) on the
+  // FTS index params — used to exercise the "store_positions" switch.
+  std::unique_ptr<FtsColumnIndexer> make_indexer_with_extra(
+      const std::string &extra_params,
+      const std::string &field_name = "content") {
+    auto fts_params = std::make_shared<zvec::FtsIndexParams>(
+        "whitespace", std::vector<std::string>{"lowercase"}, extra_params);
+    auto field_meta = make_test_field_meta(field_name, fts_params);
+    auto indexer = std::make_unique<FtsColumnIndexer>();
+    auto ret = indexer->open(field_meta, &db_, postings_cf_, positions_cf_,
+                             term_freq_cf_, max_tf_cf_, doc_len_cf_, stat_cf_);
+    EXPECT_TRUE(ret.has_value());
+    return indexer;
+  }
+
+  // Count entries currently stored in the given column family.
+  size_t cf_entry_count(rocksdb::ColumnFamilyHandle *cf) {
+    size_t count = 0;
+    std::unique_ptr<rocksdb::Iterator> iter(db_.db_->NewIterator(db_.read_opts_, cf));
+    for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+      ++count;
+    }
+    return count;
+  }
+
   RocksdbContext db_;
 
   rocksdb::ColumnFamilyHandle *postings_cf_{nullptr};
@@ -204,6 +229,32 @@ TEST_F(FtsColumnIndexerTest, OpenWithValidTokenizer) {
   EXPECT_TRUE(ret.has_value());
   EXPECT_EQ(indexer.total_docs(), 0u);
   EXPECT_EQ(indexer.total_tokens(), 0u);
+}
+
+// A "store_positions" value that is not a boolean must fail loudly at open()
+// instead of silently enabling phrase-unsupported mode.
+TEST_F(FtsColumnIndexerTest, OpenWithNonBooleanStorePositionsFails) {
+  auto fts_params = std::make_shared<zvec::FtsIndexParams>(
+      "whitespace", std::vector<std::string>{"lowercase"},
+      R"({"store_positions":"yes"})");
+  auto field_meta = make_test_field_meta("content", fts_params);
+  FtsColumnIndexer indexer;
+  auto ret = indexer.open(field_meta, &db_, postings_cf_, positions_cf_,
+                          term_freq_cf_, max_tf_cf_, doc_len_cf_, stat_cf_);
+  EXPECT_FALSE(ret.has_value());
+}
+
+// Without the flag nothing changes: positions are written and phrase queries
+// keep working (regression guard for the default path).
+TEST_F(FtsColumnIndexerTest, OpenWithoutStorePositionsFlagKeepsPositions) {
+  auto indexer = make_indexer_with_extra(R"({"ngram_min":2})");
+  EXPECT_TRUE(indexer->insert(0, "machine learning model").has_value());
+  EXPECT_GT(cf_entry_count(positions_cf_), 0u);
+
+  std::vector<FtsResult> results;
+  EXPECT_TRUE(search_ok(*indexer, "\"machine learning\"", 10, &results));
+  ASSERT_EQ(results.size(), 1u);
+  EXPECT_EQ(results[0].doc_id, 0ull);
 }
 
 TEST_F(FtsColumnIndexerTest, OpenWithNullFieldMetaFails) {
@@ -362,6 +413,50 @@ TEST_F(FtsColumnIndexerTest, SearchPhraseNotFound) {
   std::vector<FtsResult> results;
   EXPECT_TRUE(search_ok(*indexer, "\"hello foo\"", 10, &results));
   EXPECT_TRUE(results.empty());
+}
+
+// ============================================================
+// search()/insert() - {"store_positions": false}
+// ============================================================
+
+// With store_positions disabled, insert() must skip the $POS column family
+// entirely while still writing $TF (needed by BM25 and the bitpacked dump).
+TEST_F(FtsColumnIndexerTest, StorePositionsDisabledSkipsPositionsWrites) {
+  auto indexer = make_indexer_with_extra(R"({"store_positions":false})");
+  EXPECT_TRUE(indexer->insert(0, "machine learning model").has_value());
+  EXPECT_TRUE(indexer->insert(1, "machine translation").has_value());
+
+  EXPECT_EQ(cf_entry_count(positions_cf_), 0u);
+  EXPECT_EQ(cf_entry_count(term_freq_cf_), 5u);
+  // Postings and doc_len keep working so term/BM25 search is unaffected.
+  std::vector<FtsResult> results;
+  EXPECT_TRUE(search_ok(*indexer, "machine", 10, &results));
+  ASSERT_EQ(results.size(), 2u);
+}
+
+// Phrase queries are rejected with an error instead of silently returning
+// empty results when positions were never stored.
+TEST_F(FtsColumnIndexerTest, SearchPhraseRejectedWhenPositionsDisabled) {
+  auto indexer = make_indexer_with_extra(R"({"store_positions":false})");
+  EXPECT_TRUE(indexer->insert(0, "machine learning model").has_value());
+
+  std::vector<FtsResult> results;
+  EXPECT_FALSE(search_ok(*indexer, "\"machine learning\"", 10, &results));
+}
+
+// Term-level queries keep working after seal-style conversion when
+// positions are disabled; only the phrase path is affected.
+TEST_F(FtsColumnIndexerTest, StorePositionsDisabledTermSearchAfterSeal) {
+  auto indexer = make_indexer_with_extra(R"({"store_positions":false})");
+  EXPECT_TRUE(indexer->insert(0, "machine learning model").has_value());
+  EXPECT_TRUE(indexer->insert(1, "learning machine translation").has_value());
+  EXPECT_TRUE(indexer->flush().has_value());
+  EXPECT_TRUE(indexer->convert_postings_to_bitpacked().has_value());
+
+  std::vector<FtsResult> results;
+  EXPECT_TRUE(search_ok(*indexer, "machine", 10, &results));
+  EXPECT_EQ(results.size(), 2u);
+  EXPECT_TRUE(indexer->close().has_value());
 }
 
 // Phrase with a repeated term ("a b a") exercises the dedup path in
